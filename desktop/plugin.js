@@ -1121,7 +1121,7 @@ function applyEvents(agent, events, { force = false } = {}) {
     }
 
     if (ev.type === 'approval.settled' || ev.type === 'approval.resolved') {
-      dropApproval(agent, ev.payload && ev.payload.request_id)
+      dropApproval(agent, approvalId(ev.payload), lv.runtime)
       continue
     }
 
@@ -1378,9 +1378,28 @@ async function rewindTo(agent, m, text, paths) {
 
 // Every answer is the owner's click; the plugin never answers a request on its own (catalog rule 12).
 
-function approvalOf(p) {
+function approvalId(p) {
+  const id = p?.prompt_id ?? p?.request_id ?? p?.id
+  return typeof id === 'string' ? id : ''
+}
+
+function approvalOf(p, runtime) {
+  const request_id = approvalId(p)
+  if (!request_id || !runtime) return null
+  // Modern gateways advertise exact choices; older approvals carry boolean scope flags.
+  const offered = Array.isArray(p.choices) ? p.choices : [
+    'once', 'deny',
+    ...(p.allow_session === true || (p.allow_session !== false && p.allow_permanent === true) ? ['session'] : []),
+    ...(p.allow_permanent === true ? ['always'] : [])
+  ]
+  const restricted = p.smart_denied === true || p.edit != null
   return {
-    request_id: String(p.request_id || p.id || ''),
+    request_id,
+    runtime,
+    choices: ['once', 'session', 'always', 'deny'].filter(choice => offered.includes(choice) && (
+      choice === 'session' ? !restricted && p.allow_session !== false :
+        choice === 'always' ? !restricted && p.allow_permanent !== false : true
+    )),
     command: String(p.command || p.cmd || ''),
     description: String(p.description || p.reason || p.message || ''),
     at: Date.now()
@@ -1388,33 +1407,44 @@ function approvalOf(p) {
 }
 
 function onApprovalRequest(agent, p) {
-  const req = approvalOf(p)
+  const req = approvalOf(p, liveOf(agent)?.runtime)
+  if (!req) return
   const rest = (S.approvals[agent] || []).filter(x => x.request_id !== req.request_id)
 
   S.approvals = { ...S.approvals, [agent]: [...rest, req] }
   emit()
 }
 
-function dropApproval(agent, id) {
+function dropApproval(agent, id, runtime) {
+  if (!id || !runtime) return
   const cur = S.approvals[agent] || []
-  const next = id ? cur.filter(x => x.request_id !== String(id)) : cur.slice(1)
+  const next = cur.filter(x => x.request_id !== id || x.runtime !== runtime)
 
-  if (next.length !== cur.length) {
+  // Even an unseen settlement invalidates any pending snapshot taken before it.
+  if (next.length !== cur.length || liveOf(agent)?.runtime === runtime) {
     S.approvals = { ...S.approvals, [agent]: next }
-    emit()
+    if (next.length !== cur.length) emit()
   }
 }
 
-// choice: once | session (Hermes remembers it for this chat/goal) | always (Hermes's permanent allow) | deny.
+// choice: once | session (chat session, not goal) | always (Hermes's permanent allow) | deny.
 async function answerApproval(agent, req, choice) {
-  const lv = liveOf(agent)
-
-  if (!lv || !lv.runtime) {
-    throw new Error('The agent’s session is not ready yet; try again in a moment.')
+  const runtime = liveOf(agent)?.runtime
+  const current = (S.approvals[agent] || []).find(x => x.request_id === req.request_id && x.runtime === runtime)
+  if (!current || req.runtime !== runtime || !req.choices.includes(choice) || !current.choices.includes(choice) ||
+      current.command !== req.command || current.description !== req.description) {
+    throw new Error('This approval choice is no longer available for the current session.')
   }
 
-  await rp(agent, 'approval.respond', { session_id: lv.runtime, choice, ...(req.request_id ? { request_id: req.request_id } : {}) })
-  dropApproval(agent, req.request_id)
+  const result = await rp(agent, 'approval.respond', { session_id: runtime, request_id: req.request_id, choice })
+  if (result?.resolved === 0 || result?.status === 'already_resolved') {
+    dropApproval(agent, req.request_id, runtime)
+    throw new Error('This approval is no longer pending; the choice was not applied.')
+  }
+  if (!(result?.resolved > 0 || result?.status === 'resolved')) {
+    throw new Error('Hermes did not confirm this approval choice.')
+  }
+  dropApproval(agent, req.request_id, runtime)
 }
 
 // Pending requests survive reloads on the gateway side: re-read them.
@@ -1426,11 +1456,16 @@ async function syncApprovals(agent) {
   }
 
   try {
+    const prev = S.approvals[agent]
     const r = await rp(agent, 'approval.pending', { session_id: lv.runtime }, false)
-    const list = (Array.isArray(r && r.approvals) ? r.approvals : []).map(approvalOf)
-    const prev = S.approvals[agent] || []
-
-    if (list.length !== prev.length || list.some((x, i) => x.request_id !== (prev[i] || {}).request_id)) {
+    // A newer event, another poll, or a chat switch can make this snapshot obsolete.
+    if (!S || liveOf(agent)?.runtime !== lv.runtime || S.approvals[agent] !== prev || !Array.isArray(r?.approvals)) return
+    const list = r.approvals.map(p => approvalOf(p, lv.runtime)).filter(Boolean)
+    if (list.length !== (prev?.length || 0) || list.some((x, i) => {
+      const old = prev[i]
+      return x.request_id !== old.request_id || x.runtime !== old.runtime || x.command !== old.command ||
+        x.description !== old.description || x.choices.join(',') !== old.choices.join(',')
+    })) {
       S.approvals = { ...S.approvals, [agent]: list }
       emit()
     }
@@ -2234,7 +2269,7 @@ function QueueTray({ s, agent, running }) {
 
 
 function Approvals({ s, agent }) {
-  const list = s.approvals[agent] || []
+  const list = (s.approvals[agent] || []).filter(req => req.runtime === s.live[agent]?.runtime)
   const [busy, setBusy] = useState('')
   const [err, setErr] = useState(null)
 
@@ -2251,7 +2286,7 @@ function Approvals({ s, agent }) {
     }
   }
 
-  if (list.length === 0) {
+  if (list.length === 0 && !err) {
     return null
   }
 
@@ -2268,11 +2303,11 @@ function Approvals({ s, agent }) {
         h(
           'div',
           { className: 'ah-approval-acts' },
-          h('button', { type: 'button', className: 'ah-btn ah-btn-tonal ah-btn-sm ah-state', disabled: !!busy, onClick: () => void answer(req, 'once') }, h(Icon, { name: 'check', size: 14 }), 'Allow'),
-          h('button', { type: 'button', className: 'ah-btn ah-btn-outlined ah-btn-sm ah-state', disabled: !!busy, title: 'Hermes remembers this for the current chat session (the goal in progress)', onClick: () => void answer(req, 'session') }, h(Icon, { name: 'target', size: 14 }), 'Always allow in this goal'),
-          h('button', { type: 'button', className: 'ah-btn ah-btn-outlined ah-btn-sm ah-state', disabled: !!busy, title: 'Hermes always allows this kind of command from now on (its permanent allowlist)', onClick: () => void answer(req, 'always') }, h(Icon, { name: 'pass', size: 14 }), 'Always allow'),
+          req.choices.includes('once') && h('button', { type: 'button', className: 'ah-btn ah-btn-tonal ah-btn-sm ah-state', disabled: !!busy, onClick: () => void answer(req, 'once') }, h(Icon, { name: 'check', size: 14 }), 'Allow'),
+          req.choices.includes('session') && h('button', { type: 'button', className: 'ah-btn ah-btn-outlined ah-btn-sm ah-state', disabled: !!busy, title: 'Hermes remembers this for the current chat session, even if its goal changes', onClick: () => void answer(req, 'session') }, h(Icon, { name: 'target', size: 14 }), 'Allow for this chat session'),
+          req.choices.includes('always') && h('button', { type: 'button', className: 'ah-btn ah-btn-outlined ah-btn-sm ah-state', disabled: !!busy, title: 'Hermes always allows this kind of command from now on (its permanent allowlist)', onClick: () => void answer(req, 'always') }, h(Icon, { name: 'pass', size: 14 }), 'Always allow'),
           h('span', { className: 'ah-spacer' }),
-          h('button', { type: 'button', className: 'ah-btn ah-btn-text ah-btn-sm ah-state ah-btn-danger', disabled: !!busy, onClick: () => void answer(req, 'deny') }, h(Icon, { name: 'close', size: 14 }), 'Deny')
+          req.choices.includes('deny') && h('button', { type: 'button', className: 'ah-btn ah-btn-text ah-btn-sm ah-state ah-btn-danger', disabled: !!busy, onClick: () => void answer(req, 'deny') }, h(Icon, { name: 'close', size: 14 }), 'Deny')
         )
       )
     ),

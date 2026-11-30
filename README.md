@@ -170,8 +170,8 @@ reopen or delete them. The Overview tab shows every agent's current goal and the
 To undo, use ✏️ on one of your earlier messages: the Hub can restore the files to that point and rerun from there.
 
 ### 5. Permissions and commands
-When an agent wants to run something risky, a card appears in the chat: **Allow**, **Always allow in this goal**
-(Hermes remembers it for this chat session), **Always allow** (Hermes's permanent allowlist) or **Deny**. **Running commands** in the right panel lists what every agent is running; the eye icon
+When an agent wants to run something risky, the card shows the choices Hermes offers: **Allow**, **Allow for this chat session**
+(changing the goal does not reset it), **Always allow** (Hermes's permanent allowlist), or **Deny**. **Running commands** in the right panel lists what every agent is running; the eye icon
 marks commands running in the chat, the crossed eye marks background processes (click for live output).
 
 ### 6. Scheduled jobs
